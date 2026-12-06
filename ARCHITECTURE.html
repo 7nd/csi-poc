@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kv-chunk-csi — архитектура и план PoC</title>
+<style>
+:root{color-scheme:light;--ink:#172b38;--muted:#405966;--paper:#f3f7f7;--line:#bfd3d7;--accent:#00685e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.6 system-ui,sans-serif}
+header,main,footer{max-width:74rem;margin:auto;padding:1.5rem clamp(1rem,5vw,4rem)}
+header{padding-top:3rem} h1,h2,h3{line-height:1.2} h1{font-size:clamp(2rem,6vw,3.8rem);margin:.4rem 0 1rem}
+h2{margin-top:0} h3{margin-top:1.6rem} p,li{max-width:82ch}
+small,figcaption{color:var(--muted)} a{color:var(--accent)} a:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:.45rem 1rem;margin-top:1.5rem}
+section{background:white;border:1px solid var(--line);border-radius:1rem;padding:clamp(1rem,4vw,2rem);margin:0 0 1.25rem;scroll-margin:1rem}
+figure{margin:1rem 0;padding:1rem;background:#edf5f4;border-radius:.7rem;break-inside:avoid}
+figcaption{margin-top:.65rem}
+.flow{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;padding:0;margin:0;list-style:none}
+.flow li{padding:.35rem .65rem;background:#fff;border:1px solid var(--line);border-radius:.4rem}
+.flow .arrow{background:transparent;border:0;padding:0;color:var(--accent);font-weight:bold}
+.grid{display:grid;gap:.7rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))}
+.card{padding:.65rem .8rem;background:#fff;border:1px solid var(--line);border-radius:.4rem}
+.card p{margin:.3rem 0}
+.table{overflow-x:auto} table{border-collapse:collapse;width:100%} th,td{text-align:left;vertical-align:top;padding:.6rem;border-bottom:1px solid var(--line)} th{background:#edf5f4}
+code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
+@media print{body{background:white;font-size:10pt}header,main,footer{padding:.5rem}nav{display:none}section{border:0;padding:0}h2,h3{break-after:avoid}tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header>
+<small>Проектная документация · v1 и PoC · 6 декабря 2026</small>
+<h1>kv-chunk-csi</h1>
+<p class="lead">Как выдать KubeVirt загрузочный диск, перенести работающую ВМ и выключить исходный хост, сохранив доступ к данным.</p>
+<p>Гипотеза PoC состоит из двух частей. CAPK заменяет воркер из закреплённого OCI-образа, и новый воркер становится <code>Ready</code>. Stateful ВМ продолжает читать и писать в тот же PVC после штатной миграции, полного drain и выключения исходного хоста. Новый успешный <code>fsync</code> при выключенном хосте и сверка данных проверяют вторую часть гипотезы.</p>
+<p><strong>Статус.</strong> Описана проектируемая система. Код, стендовые результаты и численные пороги появятся по итогам PoC.</p>
+<nav aria-label="Разделы">
+<a href="#layers">Слои</a><a href="#csi">CSI и кэш</a><a href="#io">I/O и WAL</a><a href="#drain">Миграция и drain</a><a href="#cold">Холодные данные</a><a href="#plan">Этапы и приёмка</a>
+</nav>
+</header>
+<main>
+<section id="layers">
+<h2>1. Устройство по слоям</h2>
+<figure>
+<ul class="flow" aria-label="От гостя к постоянному хранению">
+<li>Гостевая ФС → QEMU</li><li class="arrow" aria-hidden="true">→</li><li>Raw Block PVC → Linux NBD</li><li class="arrow" aria-hidden="true">→</li><li>Хостовый endpoint → owner</li><li class="arrow" aria-hidden="true">→</li><li>Overlay / peer WAL / S3 / base</li>
+</ul>
+<figcaption>Путь данных stateful ВМ. Endpoint остаётся открытым при смене владельца. Контроллер и CSI управляют допуском, публикациями и маршрутом отдельными вызовами.</figcaption>
+</figure>
+<div class="table"><table>
+<thead><tr><th scope="col">Слой</th><th scope="col">Ответственность</th><th scope="col">Компоненты и работа проекта</th></tr></thead>
+<tbody>
+<tr><th scope="row">CAPK</th><td>Воспроизводимый системный диск заменяемого воркера. Bootstrap идёт отдельным cloud-init диском.</td><td>KubeVirt <code>containerDisk</code> из OCI по digest. Подготовить VM-шаблон CAPK и проверить замену воркера. Данные приложений workload-кластера вне этого контракта.</td></tr>
+<tr><th scope="row">KubeVirt</th><td>Загружает stateful ВМ с raw Block PVC и переносит выполнение гостя штатным pre-copy.</td><td>Одна writable загрузочная PVC в первом профиле. <code>evictionStrategy: LiveMigrate</code>, RWX для временной пары launcher одной ВМ.</td></tr>
+<tr><th scope="row">CSI и публикация</th><td>Выдаёт стабильный ID тома, готовит устройство на узле и открывает конкретному launcher доступ.</td><td>CSI protobuf, provisioner и registrar, attacher при необходимости. Реализовать RPC, проверку допуска и восстановление состояния.</td></tr>
+<tr><th scope="row">Хостовый dataplane</th><td>Владеет устройством, frontend-сессиями, локальными ссылками на base и маршрутом I/O.</td><td>Linux NBD, готовый фиксированный NBD proxy на первом этапе. Реализовать смену upstream с сохранением устройства.</td></tr>
+<tr><th scope="row">Горячее хранение</th><td>Один owner обслуживает актуальное представление тома. Peer хранит реплику журнала.</td><td>Ранняя проверка на qcow2 поверх raw base через QEMU Storage Daemon или qemu-nbd. Для durable пути реализовать дельты, LSN, репликацию и replay. Pebble с синхронными батчами — кандидат.</td></tr>
+<tr><th scope="row">Базовый образ</th><td>Immutable raw-образ с фиксированными размером и digest. У каждого PVC собственный COW.</td><td>Полный локальный prefetch с проверкой digest. Закреплённый digest живёт вместе с PVC, смена тега влияет на новые тома.</td></tr>
+<tr><th scope="row">Холодное хранение</th><td>Хранит опубликованные версии чанков и страницы манифеста.</td><td>S3 API, подходящий готовый backend или RustFS на автономном стенде. Реализовать компакцию, публикацию корня и сбор объектов.</td></tr>
+<tr><th scope="row">Контроллер</th><td>Хранит ID, digest, размер, эпоху, owner, peer и корень манифеста. Управляет допуском и эвакуацией.</td><td>Kubernetes CRD и CAS по <code>resourceVersion</code>. Реализовать reconcile, перенос зависимостей и <code>StorageEvacuated</code>.</td></tr>
+</tbody></table></div>
+<p>Границы v1 включают загрузку, рестарт с тем же PVC, миграцию и полную эвакуацию. Снапшоты CSI, расширение, файловый экспорт, произвольные одновременные писатели, дедупликация и post-copy памяти остаются за рамками v1.</p>
+</section>
+
+<section id="csi">
+<h2>2. Публикация диска и кэш образов</h2>
+<figure>
+<ul class="flow" aria-label="Путь управляющего вызова CSI">
+<li>kubelet</li><li class="arrow" aria-hidden="true">→</li><li>CSI gRPC → csi-node</li><li class="arrow" aria-hidden="true">→</li><li>gRPC через Unix-сокет → csi-dataplane</li><li class="arrow" aria-hidden="true">→</li><li>Устройство, сессия, bind mount</li>
+</ul>
+<figcaption>Сокет dataplane ограничен по доступу. После рестарта csi-node сверяет состояние с dataplane и фактическими bind mount. Устройство и работающие публикации сохраняются.</figcaption>
+</figure>
+<div class="table"><table>
+<thead><tr><th scope="col">Операция</th><th scope="col">Результат и поведение при повторе</th></tr></thead>
+<tbody>
+<tr><th scope="row">Create / Delete</th><td>Совместимый повтор Create возвращает тот же ID. Конфликт параметров даёт <code>ALREADY_EXISTS</code>. Delete активного тома отклоняется. Успешное удаление фиксирует tombstone, закрывает новые публикации и позволяет асинхронно собрать объекты. Повтор для отсутствующего или удалённого тома успешен.</td></tr>
+<tr><th scope="row">Stage</th><td>Проверяет параметры raw Block, готовит base и экспорт. Ключ стадии — <code>(volume_id, staging_target_path)</code>. Совместимый повтор сохраняет устройство и pin. Конфликт отклоняется.</td></tr>
+<tr><th scope="row">Publish</th><td>Связывает pod UID, VMI и PVC с разрешённой публикацией. Регистрирует сессию до bind mount. Повтор сверяет и завершает оба действия. Временный двойной доступ разрешён согласованной паре launcher одной VMI.</td></tr>
+<tr><th scope="row">Unpublish / Unstage</th><td>Unpublish снимает конкретный путь и отзывает сессию. Unstage при живых публикациях возвращает <code>FAILED_PRECONDITION</code>. После снятия публикаций освобождается pin стадии. Независимые ссылки owner и migration target сохраняют обслуживание, в том числе если target ещё идёт через source.</td></tr>
+</tbody></table></div>
+<h3>Как образ попадает в кэш</h3>
+<figure>
+<ul class="flow" aria-label="Последовательность подготовки образа">
+<li>Резерв полного размера</li><li class="arrow" aria-hidden="true">→</li><li>Одна загрузка на digest</li><li class="arrow" aria-hidden="true">→</li><li>Проверка размера и digest</li><li class="arrow" aria-hidden="true">→</li><li>Sync и атомарная установка</li><li class="arrow" aria-hidden="true">→</li><li>Выдача pin</li>
+</ul>
+<figcaption>Готовый файл и каталог синхронизируются при установке. Параллельные потребители ждут одну загрузку, затем получают отдельные ссылки. Временный или повреждённый файл недоступен для Stage.</figcaption>
+</figure>
+<p>Квота включает готовые образы и резервы. При нехватке места вытесняются давно использованные образы без pin. Выдача pin атомарна относительно вытеснения, а после рестарта живые ссылки восстанавливаются до его включения. Если все кандидаты закреплены, подготовка target сообщает о нехватке места, source продолжает обслуживать гостя. Отмена освобождает ссылку соответствующей подготовки.</p>
+</section>
+
+<section id="io">
+<h2>3. Чтение, запись и долговечность</h2>
+<figure>
+<ul class="flow" aria-label="Приоритет источников чтения">
+<li>Горячий overlay</li><li class="arrow" aria-hidden="true">→</li><li>Опубликованный холодный чанк</li><li class="arrow" aria-hidden="true">→</li><li>Immutable raw base</li>
+</ul>
+<figcaption>Для каждого диапазона действует первое имеющееся изменение. Явные нули перекрывают base. Частичная запись сохраняет соседние байты. DISCARD отключён.</figcaption>
+</figure>
+<figure>
+<div class="grid">
+<div class="card"><strong>1. Гость → owner</strong><p>Обычный WRITE завершается после достижения видимости для чтений. FLUSH и FUA требуют долговечности.</p></div>
+<div class="card"><strong>2. Owner → peer</strong><p>Ограниченные батчи с томом, эпохой, LSN, диапазоном, данными и контрольной суммой отправляются по gRPC.</p></div>
+<div class="card"><strong>3. Peer → owner → гость</strong><p>Peer после sync возвращает непрерывный durable LSN. Owner завершает барьер после нужного ACK и собственной долговечной фиксации.</p></div>
+</div>
+<figcaption>FLUSH покрывает предшествующие записи до барьера. FUA требует долговечной фиксации помеченной операции на обоих узлах. Узлы находятся в разных доменах отказа.</figcaption>
+</figure>
+<p>После разрыва owner запрашивает durable LSN текущей эпохи и досылает хвост. Совпадающий повтор LSN применяется один раз. Конфликт, разрыв последовательности и старая эпоха отклоняются без продвижения ACK. При сокращённом WAL peer восстанавливается от согласованного checkpoint и затем принимает хвост. При потере peer очереди ограничиваются, барьеры без защиты не подтверждаются.</p>
+<p>Межузловые TCP-соединения аутентифицируются, шифруются и проверяют доступ сессии к тому. Mutable reads, записи и барьеры идут к текущему owner. Потерянный ответ на мутацию требует сверки результата. При отсутствии достоверной сверки применяется ограниченное ожидание с явной ошибкой. Прозрачный повтор, если он появится, требует устойчивого ID сессии и запроса и переноса сведений о незавершённых операциях.</p>
+<p>К формату журнала вернёмся после сравнения на частых 4 KiB записях. Исходный вариант — 16 KiB подблоки с 64-битной маской на чанк 1 MiB. Второй вариант — записи диапазонов <code>offset + length</code>. Выбор должен дать один авторитетный формат overlay.</p>
+</section>
+
+<section id="drain">
+<h2>4. Миграция гостя и перенос владельца</h2>
+<figure>
+<div class="grid">
+<div class="card"><strong>До миграции</strong><p>A: гость и owner.<br>B: готовится target.<br>C: peer.</p></div>
+<div class="card"><strong>Гость уже на B</strong><p>B: гость → локальный endpoint → owner A.<br>C: peer.<br>A продолжает обслуживать диск.</p></div>
+<div class="card"><strong>После handoff</strong><p>B: гость → тот же endpoint → owner B.<br>C: peer вне A.<br>A: зависимости проверены и сняты.</p></div>
+</div>
+<figcaption>Пример размещения на трёх независимых хостах. В итоговом тесте нужен второй том, для которого A является только peer. Его реплика тоже должна переехать.</figcaption>
+</figure>
+<ol>
+<li>Контроллер принимает запрос обслуживания и исключает A из нового размещения owner и peer. Готовит на B base, предварительную копию overlay и защищённое размещение peer вне A. KubeVirt переносит гостя штатным pre-copy.</li>
+<li>После перехода гостя на B endpoint удерживает новые запросы в ограниченной очереди. Старый owner закрывает приём, ждёт однозначных результатов текущих операций, фиксирует <code>final_lsn</code> со всем уже видимым хвостом, включая записи после последнего FLUSH. Target подтверждает replay, peer готов обеспечивать заявленную долговечность.</li>
+<li>Контроллер подтверждает fencing старого owner, закрывает прежнюю эпоху и условно активирует новую. Endpoint меняет upstream и выпускает очередь. Handoff привязан к <code>volume_id</code>, <code>migration_id</code> и ожидаемой эпохе, поэтому повтор reconcile продолжает ту же операцию.</li>
+<li>Контроллер освобождает A от ролей owner и peer по всем томам и проверяет, что холодное хранилище и координация переживут выключение A, если у них есть зависимость от этого хоста. После проверки маршрутов и репликации выставляет <code>StorageEvacuated</code>.</li>
+</ol>
+<figure>
+<ul class="flow" aria-label="Условия выключения и проверка">
+<li>Kubernetes drain завершён</li><li class="arrow" aria-hidden="true">+</li><li>StorageEvacuated</li><li class="arrow" aria-hidden="true">→</li><li>Выключить A</li><li class="arrow" aria-hidden="true">→</li><li>I/O + новый fsync + сверка</li>
+</ul>
+<figcaption>Для выключения нужны оба условия. Нехватка места, peer или доступных доменов оставляет обслуживание незавершённым.</figcaption>
+</figure>
+<p>До fencing отмена может вернуть прежний маршрут. После fencing восстановление продолжается через новую эпоху. При аварийном failover продвижение требует подтверждённого fencing. На стенде его можно проверить подтверждённым выключением A. После возврата A проверить отказ старому владельцу, отозванной frontend-сессии и повтору старого migration RPC.</p>
+</section>
+
+<section id="cold">
+<h2>5. Холодные данные и очистка</h2>
+<figure>
+<ul class="flow" aria-label="Публикация холодных данных">
+<li>Согласованные байты и версии</li><li class="arrow" aria-hidden="true">→</li><li>PUT immutable чанков и страниц</li><li class="arrow" aria-hidden="true">→</li><li>CAS корня по эпохе и версии</li><li class="arrow" aria-hidden="true">→</li><li>Очистка опубликованных версий</li>
+</ul>
+<figcaption>Манифест становится видим после CAS. Сбой между PUT и CAS оставляет старый корень рабочим, а недостижимые объекты подлежат сбору.</figcaption>
+</figure>
+<p>Компактор очищает только вошедшие в опубликованный манифест версии. WAL сокращается до непрерывного опубликованного префикса, когда этот диапазон больше не нужен репликации, переносу и восстановлению. Недоступный S3 вызывает ограничение записи до переполнения локального WAL. После tombstone сбор проверяет достижимость и освобождение ссылок. Базовые образы удаляет администратор после проверки ссылок томов.</p>
+<p>Файловый backend проверяет восстановление из манифеста и сбой PUT/CAS. Отдельный S3/EC стенд проверяет размещение всех шести шардов EC 4+2, потерю одного и двух доменов, heal, чтение под нагрузкой и backpressure. При одном шарде на домен нужны шесть независимых доменов. Это отдельная топология от трёх хостов теста hot storage.</p>
+</section>
+
+<section id="plan">
+<h2>6. Порядок работ и приёмка</h2>
+<figure>
+<ul class="flow" aria-label="Последовательность этапов PoC">
+<li>Независимые проверки</li><li class="arrow" aria-hidden="true">→</li><li>Контракты CSI, транспорта и кэша</li><li class="arrow" aria-hidden="true">→</li><li>Интеграция handoff</li><li class="arrow" aria-hidden="true">→</li><li>Drain с выключением + отдельный failover</li>
+</ul>
+<figcaption>Ранний тест миграции использует фиксированный upstream и проверяет перенос гостя под I/O. Итоговый тест добавляет смену владельца и освобождение хоста от хранения.</figcaption>
+</figure>
+<div class="table"><table>
+<thead><tr><th scope="col">Что делаем</th><th scope="col">Что проверяем на выходе</th></tr></thead>
+<tbody>
+<tr><th scope="row">CAPK</th><td>Удалить тестовый воркер, дождаться замены с тем же OCI digest и <code>Ready</code> в workload-кластере. Проверить условия graceful eviction на выбранном релизе.</td></tr>
+<tr><th scope="row">COW и ранняя миграция</th><td>Два PVC из общего base, первый старт, соседние байты при частичных записях, явные нули и изоляция. Перенос в обе стороны и отмена под I/O на двух вычислительных узлах с фиксированным owner.</td></tr>
+<tr><th scope="row">Контракты CSI и кэша</th><td>Потеря ответа и рестарты на границах Stage/Publish, один ID, один экспорт и один pin на ссылку. Запрет третьему pod и другой VMI. Параллельная загрузка, обрыв, повреждение, малая квота и гонка pin с eviction. Снять source-публикацию при работе target через source.</td></tr>
+<tr><th scope="row">WAL и барьеры</th><td>Эталон байтов и внешний журнал операций после fsync/FUA. Инъекции до и после sync, обрыв батча, дубликат, конфликт LSN, разрыв последовательности, checkpoint/replay. Трассировка барьеров до обоих журналов и восстановление защиты после потери peer.</td></tr>
+<tr><th scope="row">Холодные данные</th><td>Файловый backend и отдельный S3/EC стенд с проверками из раздела о холодном хранении.</td></tr>
+<tr><th scope="row">Полный drain и авария</th><td>Проверить смешанный I/O с незафиксированным хвостом, второй том, выключение и возврат source. Повторить с заполненным WAL, недоступным новым peer, сетевым разрывом и рестартом контроллера на границах handoff. Отдельно проверить холодный старт после аварийного failover.</td></tr>
+</tbody></table></div>
+<h3>Критерии прохождения</h3>
+<ul>
+<li>Ноль потерянных видимых записей в плановой миграции, в том числе после последнего гостевого FLUSH.</li>
+<li>Ноль потерянных данных, покрытых успешным FLUSH/FUA при одном предусмотренном отказе хоста.</li>
+<li>Ноль успешных stale-epoch commit и EIO при штатном drain. Гость продолжает I/O и выполняет новый fsync после физического или эквивалентного стендового выключения source.</li>
+<li>Проходят <code>csi-sanity</code> для объявленных возможностей и E2E KubeVirt/CAPK. В отчёте указаны версии, OCI digests, ядро и модули, приложен SBOM CycloneDX или SPDX через Syft.</li>
+</ul>
+<p>Замеряем время до запуска гостя на target, паузу I/O при handoff, время до готовности source к выключению, аварийный RTO, guest p95/p99 fsync, рост WAL, объём overlay и сетевой трафик. Численные пороги согласуем после первого замера. Таймауты и ошибки при аварии остаются предметом стендовой проверки.</p>
+</section>
+</main>
+<footer>
+<p>Основание документа — <a href="POC_PLAN.md">план PoC</a> и <a href="SPEC_V1.md">спецификация v1</a>. Схемы встроены в HTML и доступны офлайн.</p>
+</footer>
+</body>
+</html>
