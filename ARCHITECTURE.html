@@ -72,10 +72,10 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <a href="#layers"><strong>Kubernetes / KubeVirt</strong><span>Запуск ВМ, публикация дисков и обслуживание хостов</span></a>
 <div class="map-lanes">
 <div class="map-lane">
-<a href="#capk-test"><strong>CAPK-воркер</strong><span>OCI containerDisk по digest → замена воркера → Ready</span></a>
+<a href="#capk-test"><strong>CAPK-воркер</strong><span>containerDisk и локальный RWO scratch → сравнение замены до Ready</span></a>
 </div>
 <div class="map-lane">
-<a href="#diagram-io-path"><strong>Stateful ВМ</strong><span>Гость → raw Block PVC → endpoint → owner</span></a>
+<a href="#diagram-io-path"><strong>Stateful ВМ</strong><span>Persistent raw Block RWX → endpoint → owner</span></a>
 <a href="#diagram-reads"><strong>Owner и overlay</strong><span>Чтение из overlay, S3 или локального raw base</span></a>
 <div class="branches">
 <a href="#diagram-wal"><strong>Peer WAL</strong><span>Репликация и durable ACK</span></a>
@@ -129,6 +129,7 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <p><strong>Control plane назначает владельца, разрешает доступ и координирует переходы.</strong> <strong>Data plane обслуживает блочные запросы и применяет эти решения на хостах.</strong> Хостовый <code>csi-dataplane</code> находится на границе: принимает управляющие команды через Unix-сокет и держит открытым устройство, через которое идёт гостевой I/O.</p>
 <figure>
 <h3>Три маршрута между компонентами</h3>
+<p>Управление CSI и подготовка локального диска применимы к обоим CSI-профилям. Репликация peer WAL, холодный слой и handoff относятся к persistent RWX. В прототипе ephemeral RWO гостевой диск использует локальный scratch, привязанный к узлу, с ограниченной ёмкостью и освобождением при удалении тома. Штатный CAPK <code>containerDisk</code> подготавливает KubeVirt.</p>
 <ol class="diagram routes">
 <li><details><summary>Управление · CSI и CRD</summary><p>Kubelet вызывает <code>csi-node</code>, тот вызывает хостовый <code>csi-dataplane</code> через gRPC/UDS. Контроллер сверяет фактическое состояние с CRD, размещает owner и peer, ведёт миграцию и проверяет готовность хоста к выключению.</p></details></li>
 <li><details><summary>Данные · NBD</summary><p>QEMU обращается к raw Block PVC. Linux NBD передаёт запрос локальному endpoint. Если owner на другом хосте, endpoint идёт к нему по аутентифицированному и шифрованному TCP. Обычный I/O проходит без обращения к Kubernetes API.</p></details></li>
@@ -140,14 +141,15 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <div class="table"><table>
 <thead><tr><th scope="col">Операция</th><th scope="col">Что делает control plane</th><th scope="col">Что делает data plane</th><th scope="col">По чему видим завершение</th></tr></thead>
 <tbody>
-<tr><th scope="row">Создать том</th><td>Закрепляет volume ID, digest, размер и совместимые параметры Create. Хранит состояние тома и корень манифеста.</td><td>При Stage подготавливает локальный base, закрепляет pin и создаёт устойчивый экспорт.</td><td>Повтор Create даёт тот же ID, повтор Stage возвращает тот же экспорт с той же ссылкой.</td></tr>
-<tr><th scope="row">Открыть доступ гостю</th><td>По pod UID, VMI, PVC и состоянию миграции разрешает одну публикацию или штатную пару launcher. <code>csi-node</code> выполняет публикацию через bind mount после регистрации сессии.</td><td>Регистрирует сессию, обслуживает её через staged device и проверяет право на том. Снятие публикации отзывает конкретную сессию.</td><td>Повтор восстанавливает недостающую часть между регистрацией и bind mount. При рестарте CSI-агента действующий экспорт сохраняется.</td></tr>
+<tr><th scope="row">Создать том · CreateVolume</th><td>Закрепляет volume ID, digest, размер и совместимые параметры Create. Хранит состояние тома и корень манифеста.</td><td>Подготовка локального устройства начинается при Stage.</td><td>Совместимый повтор Create возвращает тот же ID. Несовместимый повтор возвращает <code>ALREADY_EXISTS</code>.</td></tr>
+<tr><th scope="row">Подготовить диск · NodeStageVolume</th><td><code>csi-node</code> проверяет запрос raw Block и передаёт операцию dataplane по UDS.</td><td>Готовит проверенный base, удерживает pin и создаёт устойчивый экспорт для <code>(volume_id, staging_target_path)</code>.</td><td>Совместимый повтор возвращает тот же экспорт с тем же pin.</td></tr>
+<tr><th scope="row">Открыть доступ гостю · NodePublishVolume</th><td>По pod UID, VMI, PVC и состоянию миграции разрешает одну публикацию или штатную пару launcher. <code>csi-node</code> выполняет публикацию через bind mount после регистрации сессии.</td><td>Регистрирует сессию, обслуживает её через staged device и проверяет право на том. Снятие публикации отзывает конкретную сессию.</td><td>Повтор восстанавливает недостающую часть между регистрацией и bind mount. При рестарте CSI-агента действующий экспорт сохраняется.</td></tr>
 <tr><th scope="row">Читать и писать</th><td>Задаёт активную эпоху, owner и peer.</td><td>Owner обслуживает чтения и записи, ведёт порядок LSN и реплицирует WAL. Обычный WRITE подтверждает видимость. FLUSH или FUA требует локального sync и непрерывного durable ACK peer через требуемую операцию.</td><td>Гость получает результат I/O. При потере peer защита определяет возможность завершить барьер, очереди ограничены.</td></tr>
 <tr><th scope="row">Перенести владельца</th><td>Готовит target и peer вне source, отслеживает миграцию гостя. Повторяет handoff по <code>volume_id</code>, <code>migration_id</code> и ожидаемой эпохе. После подтверждённого fencing условно активирует новую эпоху.</td><td>Удерживает новые запросы в ограниченной очереди, завершает принятые, фиксирует <code>final_lsn</code> и подтверждает replay. После fencing меняет upstream того же endpoint и выпускает очередь. Запрос устаревшей эпохи отклоняется до изменения данных или маршрута.</td><td>Target обслуживает тот же диск с полным видимым хвостом и peer вне source. До fencing отмена может вернуть прежний маршрут. После fencing reconcile продолжает перенос в новой эпохе.</td></tr>
 <tr><th scope="row">Выключить source</th><td>Проверяет все тома с ролями owner и peer на source, текущие маршруты и зависимости от хранилища и координации. Выставляет <code>StorageEvacuated</code> после проверок.</td><td>Продолжает обслуживать тома через маршруты и реплики вне source.</td><td>Готовность к выключению требует Kubernetes drain и <code>StorageEvacuated</code>. Стенд подтверждает результат новым fsync после выключения.</td></tr>
 </tbody>
 </table></div>
-<p>CAS по <code>resourceVersion</code> защищает обновление метаданных от гонок. Fencing защищает путь записи: компоненты, принимающие записи, закрывают старую эпоху. Это две отдельные проверки handoff. Если контроллер перезапустился или потерял ответ, reconcile сверяет фактическое состояние и доводит ту же операцию до конца.</p>
+<p>Здесь и далее порядок handoff относится к persistent RWX. CAS по <code>resourceVersion</code> защищает обновление метаданных от гонок. Fencing защищает путь записи: компоненты, принимающие записи, закрывают старую эпоху. Это две отдельные проверки handoff. Если контроллер перезапустился или потерял ответ, reconcile сверяет фактическое состояние и доводит ту же операцию до конца.</p>
 </section>
 
 <section id="csi">
@@ -265,6 +267,13 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 
 <section id="plan">
 <h2>6. Порядок работ и приёмка</h2>
+<h3>Критический путь полного PoC</h3>
+<ol>
+<li>Отдельно поднять базовый Block CSI и проверить KubeVirt pre-copy через подготовленный raw PVC с фиксированным upstream. Свести их в прогоне через фактический CSI, включая допуск пары launcher и запрет третьего потребителя.</li>
+<li>Параллельно прогнать автономный hot path с WAL/replay, durable ACK и fencing. К динамическому handoff перейти после успешных прогона через CSI и автономных тестов WAL/fencing.</li>
+<li>Собрать перенос owner и peer, затем провести плановый drain с выключением source и отдельный аварийный failover. При аварии проверить подтверждённое fencing, replay защищённого префикса и новые защищённые барьеры.</li>
+</ol>
+<p>CAPK и холодный EC идут параллельно. EC становится зависимостью прогона drain, если тот использует cold checkpoint или выключает хост, от которого зависит холодный слой.</p>
 <figure id="diagram-plan">
 <h3>Этапы PoC</h3>
 <ol class="diagram">
@@ -279,7 +288,7 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <div class="table"><table>
 <thead><tr><th scope="col">Что делаем</th><th scope="col">Что проверяем на выходе</th></tr></thead>
 <tbody>
-<tr id="capk-test"><th scope="row">CAPK</th><td>Удалить тестовый воркер, дождаться замены с тем же OCI digest и <code>Ready</code> в workload-кластере. Проверить условия graceful eviction на выбранном релизе.</td></tr>
+<tr id="capk-test"><th scope="row">CAPK</th><td>Проверить совместимость PVC в шаблоне CAPK. Сравнить штатный <code>containerDisk</code> и прототип локального CSI RWO scratch с теми же образом, bootstrap и лимитами. Измерить холодную и прогретую подготовку диска и время до <code>Ready</code>. Для CSI проверить освобождение ресурсов и нулевой обмен с Peer-WAL и EC при прогретом base. <code>containerDisk</code> остаётся рабочим вариантом до решения по результатам сравнения.</td></tr>
 <tr><th scope="row">COW и ранняя миграция</th><td>Два PVC из общего base, первый старт, соседние байты при частичных записях, явные нули и изоляция. Перенос в обе стороны и отмена под I/O на двух вычислительных узлах с фиксированным owner.</td></tr>
 <tr><th scope="row">Контракты CSI и кэша</th><td>Потеря ответа и рестарты на границах Stage/Publish, один ID, один экспорт и один pin на ссылку. Запрет третьему pod и другой VMI. Параллельная загрузка, обрыв, повреждение, малая квота и гонка pin с eviction. Снять source-публикацию при работе target через source.</td></tr>
 <tr><th scope="row">WAL и барьеры</th><td>Эталон байтов и внешний журнал операций после fsync/FUA. Инъекции до и после sync, обрыв батча, дубликат, конфликт LSN, разрыв последовательности, checkpoint/replay. Трассировка барьеров до обоих журналов и восстановление защиты после потери peer.</td></tr>
@@ -287,6 +296,7 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <tr><th scope="row">Полный drain и авария</th><td>Проверить смешанный I/O с незафиксированным хвостом, второй том, выключение и возврат source. Повторить с заполненным WAL, недоступным новым peer, сетевым разрывом и рестартом контроллера на границах handoff. Отдельно проверить холодный старт после аварийного failover.</td></tr>
 </tbody></table></div>
 <h3>Критерии прохождения</h3>
+<p>При rolling update <code>csi-node</code> под записью проверяем сохранение device identity, отсутствие сбросов устройства и ошибок I/O. На TCP-стенде фиксируем пропускную способность, RTT и CPU. Для автоматического failover lease проверяется отдельно с паузой процесса, задержанным renew и сетевым разделением. Стартовые параметры опыта из v1 — TTL 3 с, renew 500 мс и запас 600 мс. Базовый сценарий опирается на подтверждённое отключение source.</p>
 <ul>
 <li>Ноль потерянных видимых записей в плановой миграции, в том числе после последнего гостевого FLUSH.</li>
 <li>Ноль потерянных данных, покрытых успешным FLUSH/FUA при одном предусмотренном отказе хоста.</li>
