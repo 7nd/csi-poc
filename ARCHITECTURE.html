@@ -21,6 +21,7 @@ figure h3{margin:0 0 .75rem}
 .diagram:has(>li:nth-child(3):last-child){--columns:3}
 .diagram li{position:relative;max-width:none;min-width:0}
 .diagram li:not(:last-child)::after{content:"";position:absolute;top:1.45rem;left:calc(100% + .26rem);width:1.22rem;height:.65rem;background:var(--accent);clip-path:polygon(0 42%,70% 42%,70% 0,100% 50%,70% 100%,70% 58%,0 58%);pointer-events:none}
+.diagram.routes li::after{display:none}
 .diagram details,.map a{background:white;border:1px solid #88aaa9;border-radius:.55rem}
 .diagram summary{cursor:pointer;padding:.65rem .75rem;font-weight:650;min-height:3rem}
 .diagram summary:hover,.map a:hover{background:#dff0eb}
@@ -59,7 +60,7 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <p><strong>Статус.</strong> Описана проектируемая система. Код, стендовые результаты и численные пороги появятся по итогам PoC.</p>
 <nav aria-label="Разделы">
 <a href="#map">Общая схема</a>
-<a href="#layers">Слои</a><a href="#csi">CSI и кэш</a><a href="#io">I/O и WAL</a><a href="#drain">Миграция и drain</a><a href="#cold">Холодные данные</a><a href="#plan">Этапы и приёмка</a>
+<a href="#layers">Слои</a><a href="#planes">Control plane и data plane</a><a href="#csi">CSI и кэш</a><a href="#io">I/O и WAL</a><a href="#drain">Миграция и drain</a><a href="#cold">Холодные данные</a><a href="#plan">Этапы и приёмка</a>
 </nav>
 </header>
 <main>
@@ -82,6 +83,7 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 </div>
 </div>
 <div class="map-lane">
+<a href="#planes"><strong>Control plane и data plane</strong><span>Граница ответственности и обмен состоянием</span></a>
 <a href="#diagram-csi"><strong>CSI и dataplane</strong><span>Допуск launcher и публикация устройства</span></a>
 <a href="#diagram-cache"><strong>Кэш base</strong><span>Предзагрузка, квота и pin</span></a>
 <a href="#diagram-handoff"><strong>Контроллер обслуживания</strong><span>Миграция, fencing и перенос owner / peer</span></a>
@@ -120,6 +122,32 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <tr><th scope="row">Контроллер</th><td>Хранит ID, digest, размер, эпоху, owner, peer и корень манифеста. Управляет допуском и эвакуацией.</td><td>Kubernetes CRD и CAS по <code>resourceVersion</code>. Реализовать reconcile, перенос зависимостей и <code>StorageEvacuated</code>.</td></tr>
 </tbody></table></div>
 <p>Границы v1 включают загрузку, рестарт с тем же PVC, миграцию и полную эвакуацию. Снапшоты CSI, расширение, файловый экспорт, произвольные одновременные писатели, дедупликация и post-copy памяти остаются за рамками v1.</p>
+</section>
+
+<section id="planes">
+<h2>Control plane и data plane</h2>
+<p><strong>Control plane назначает владельца, разрешает доступ и координирует переходы.</strong> <strong>Data plane обслуживает блочные запросы и применяет эти решения на хостах.</strong> Хостовый <code>csi-dataplane</code> находится на границе: принимает управляющие команды через Unix-сокет и держит открытым устройство, через которое идёт гостевой I/O.</p>
+<figure>
+<h3>Три маршрута между компонентами</h3>
+<ol class="diagram routes">
+<li><details><summary>Управление · CSI и CRD</summary><p>Kubelet вызывает <code>csi-node</code>, тот вызывает хостовый <code>csi-dataplane</code> через gRPC/UDS. Контроллер сверяет фактическое состояние с CRD, размещает owner и peer, ведёт миграцию и проверяет готовность хоста к выключению.</p></details></li>
+<li><details><summary>Данные · NBD</summary><p>QEMU обращается к raw Block PVC. Linux NBD передаёт запрос локальному endpoint. Если owner на другом хосте, endpoint идёт к нему по аутентифицированному и шифрованному TCP. Обычный I/O проходит без обращения к Kubernetes API.</p></details></li>
+<li><details><summary>Хранение · WAL и S3</summary><p>Owner реплицирует журнал на peer по gRPC/Protobuf и получает durable ACK. Компактор пишет холодные объекты через S3 API, затем публикует корень манифеста условным обновлением. Контроллер хранит корень, а карта чанков хранится в манифесте.</p></details></li>
+</ol>
+<figcaption>Раскройте маршрут, чтобы увидеть его участников, протокол и границу ответственности.</figcaption>
+<a class="back" href="#map">К общей схеме</a>
+</figure>
+<div class="table"><table>
+<thead><tr><th scope="col">Операция</th><th scope="col">Что делает control plane</th><th scope="col">Что делает data plane</th><th scope="col">По чему видим завершение</th></tr></thead>
+<tbody>
+<tr><th scope="row">Создать том</th><td>Закрепляет volume ID, digest, размер и совместимые параметры Create. Хранит состояние тома и корень манифеста.</td><td>При Stage подготавливает локальный base, закрепляет pin и создаёт устойчивый экспорт.</td><td>Повтор Create даёт тот же ID, повтор Stage возвращает тот же экспорт с той же ссылкой.</td></tr>
+<tr><th scope="row">Открыть доступ гостю</th><td>По pod UID, VMI, PVC и состоянию миграции разрешает одну публикацию или штатную пару launcher. <code>csi-node</code> выполняет публикацию через bind mount после регистрации сессии.</td><td>Регистрирует сессию, обслуживает её через staged device и проверяет право на том. Снятие публикации отзывает конкретную сессию.</td><td>Повтор восстанавливает недостающую часть между регистрацией и bind mount. При рестарте CSI-агента действующий экспорт сохраняется.</td></tr>
+<tr><th scope="row">Читать и писать</th><td>Задаёт активную эпоху, owner и peer.</td><td>Owner обслуживает чтения и записи, ведёт порядок LSN и реплицирует WAL. Обычный WRITE подтверждает видимость. FLUSH или FUA требует локального sync и непрерывного durable ACK peer через требуемую операцию.</td><td>Гость получает результат I/O. При потере peer защита определяет возможность завершить барьер, очереди ограничены.</td></tr>
+<tr><th scope="row">Перенести владельца</th><td>Готовит target и peer вне source, отслеживает миграцию гостя. Повторяет handoff по <code>volume_id</code>, <code>migration_id</code> и ожидаемой эпохе. После подтверждённого fencing условно активирует новую эпоху.</td><td>Удерживает новые запросы в ограниченной очереди, завершает принятые, фиксирует <code>final_lsn</code> и подтверждает replay. После fencing меняет upstream того же endpoint и выпускает очередь. Запрос устаревшей эпохи отклоняется до изменения данных или маршрута.</td><td>Target обслуживает тот же диск с полным видимым хвостом и peer вне source. До fencing отмена может вернуть прежний маршрут. После fencing reconcile продолжает перенос в новой эпохе.</td></tr>
+<tr><th scope="row">Выключить source</th><td>Проверяет все тома с ролями owner и peer на source, текущие маршруты и зависимости от хранилища и координации. Выставляет <code>StorageEvacuated</code> после проверок.</td><td>Продолжает обслуживать тома через маршруты и реплики вне source.</td><td>Готовность к выключению требует Kubernetes drain и <code>StorageEvacuated</code>. Стенд подтверждает результат новым fsync после выключения.</td></tr>
+</tbody>
+</table></div>
+<p>CAS по <code>resourceVersion</code> защищает обновление метаданных от гонок. Fencing защищает путь записи: компоненты, принимающие записи, закрывают старую эпоху. Это две отдельные проверки handoff. Если контроллер перезапустился или потерял ответ, reconcile сверяет фактическое состояние и доводит ту же операцию до конца.</p>
 </section>
 
 <section id="csi">
