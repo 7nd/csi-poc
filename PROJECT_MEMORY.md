@@ -67,4 +67,10 @@
 
 ## Git и проверки Go
 
-- В [AGENTS.md](AGENTS.md) закреплены короткие ветки, изоляция параллельной работы, ревью точного diff по требованиям и стандартам, тестирование регрессий и защитное ревью границ доверия. В `.agents/skills` установлены проектные `golang-concurrency`, `golang-testing`, `code-review` и `golang-security`. Первое практическое ревью выполняется на следующем существенном изменении. Удалённый репозиторий не настроен.
+- В [AGENTS.md](AGENTS.md) закреплены короткие ветки, изоляция параллельной работы, ревью точного diff по требованиям и стандартам, тестирование регрессий и защитное ревью границ доверия. В `.agents/skills` установлены проектные `golang-concurrency`, `golang-testing`, `code-review` и `golang-security`. Первое практическое ревью выполняется на следующем существенном изменении. Подключён `origin` для `7nd/csi-poc`, исходный каркас опубликован в `master`.
+
+## Стенд dev-bm
+
+- Доступ проверен 6 декабря 2026 по отдельному kubeconfig dev-bm с контекстом `kubernetes-admin@cluster.local`. Kubernetes v1.35.4, KubeVirt v1.8.3 в фазе Deployed, установлен Longhorn CSI. Проверка read-only; манифесты не применялись.
+- Два узла Ready. `k8s-test-node3` — единственный подтверждённый KVM compute с `virt-handler`; `k8s-test-master2` — control plane с taint, без KVM в allocatable. Одиночные проверки возможны, для pre-copy нужен ещё один compute с KVM, для полного drain — три независимых storage-хоста по топологии PoC.
+- RBAC разрешает создание namespace, DaemonSet, PV, VMI и CRD. Namespace `csi-poc` пока отсутствует. Перед развёртыванием использовать отдельный `kubectl` v1.35.x: установленный клиент v1.31.2 вне поддерживаемого диапазона для API v1.35.
