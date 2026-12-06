@@ -268,8 +268,8 @@ code{font-size:.93em;overflow-wrap:anywhere} .lead{font-size:1.16rem}
 <figure id="diagram-plan">
 <h3>Этапы PoC</h3>
 <ol class="diagram">
-<li><details><summary>Независимые проверки</summary><p>Проверяем замену CAPK-воркера, COW, раннюю миграцию через фиксированный proxy, долговечность и холодный backend.</p></details></li>
-<li><details><summary>Проверки контрактов</summary><p>Инъекции сбоев проверяют CSI и UDS, допуск сессий, WAL и барьеры, квоту и pin кэша.</p></details></li>
+<li><details><summary>Независимые проверки</summary><p>Параллельно сравниваем CAPK containerDisk и CSI RWO scratch, проверяем COW/CSI и кэш, миграцию через фиксированный proxy с подготовленным raw PVC, WAL/fencing и холодный backend.</p></details></li>
+<li><details><summary>Проверки контрактов</summary><p>Повторяем раннюю миграцию через фактический CSI, проверяем допуск launcher-сессий и rolling update агента. После успеха этого прогона и тестов WAL/fencing переходим к динамическому handoff.</p></details></li>
 <li><details><summary>Интеграция handoff</summary><p>Собираем динамический маршрут, replay и fencing. Проверяем миграцию гостя под смешанным I/O.</p></details></li>
 <li><details><summary>Итоговая приёмка</summary><p>Выключаем source после drain, проверяем данные и новый fsync. Аварийный failover проверяем отдельным сценарием.</p></details></li>
 </ol>
